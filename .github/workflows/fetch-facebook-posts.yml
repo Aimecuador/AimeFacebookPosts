@@ -2,54 +2,61 @@ name: Fetch Facebook Posts
 
 on:
   schedule:
-    - cron: '0 * * * *' # Cada hora
+    - cron: '23 * * * *'
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noticias-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  fetch-posts:
+  comprobar:
     runs-on: ubuntu-latest
-    env:
-      FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
+    timeout-minutes: 5
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v3
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 18
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - run: node --test tests/noticias.mjs
 
-      - name: Install node-fetch
-        run: npm install node-fetch@2
-
-      - name: Ejecutar script en línea
+  actualizar:
+    needs: comprobar
+    if: >-
+      github.repository == 'Aimecuador/AimeFacebookPosts' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - name: Consultar publicaciones públicas de AIME
+        env:
+          FACEBOOK_PAGE_TOKEN: ${{ secrets.FACEBOOK_PAGE_TOKEN }}
+        run: node scripts/noticias.mjs
+      - name: Actualizar únicamente el archivo de noticias
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          node -e "
-            const fetch = require('node-fetch');
-            const fs = require('fs');
-            
-            const url = 'https://graph.facebook.com/145812602695267' + '/posts?fields=message,created_time,full_picture,permalink_url,attachments&access_token=' + process.env.FACEBOOK_ACCESS_TOKEN;
-      
-            fetch(url)
-              .then(res => res.json())
-              .then(data => {
-                if (data.error) {
-                  console.error('⚠️ Facebook API error:', data.error);
-                  process.exit(1);
-                }
-                fs.writeFileSync('posts.json', JSON.stringify(data.data, null, 2));
-                console.log('✅ Posts guardados en posts.json');
-              })
-              .catch(err => {
-                console.error('❌ Error:', err);
-                process.exit(1);
-              });
-          "
-
-      - name: Commit and push JSON
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add posts.json
-          git commit -m "Update Facebook posts [bot]" || echo "No changes to commit"
-          git push
+          set -euo pipefail
+          if git diff --quiet -- posts.json; then exit 0; fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')" = "$GITHUB_SHA"
+          base64 -w 0 posts.json | jq -Rs --arg sha "$(git rev-parse HEAD:posts.json)" \
+            '{branch:"main", message:"Actualizar publicaciones de AIME", sha:$sha, content:.}' | \
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/posts.json" --silent --input -
